@@ -1,4 +1,5 @@
 #Requires -RunAsAdministrator
+$ProgressPreference = 'SilentlyContinue'
 param([switch]$Uninstall)
 
 $ErrorActionPreference = "Stop"
