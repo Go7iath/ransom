@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
-"""Windows boot logger / failed-login alert. Sends events by SMTP (write-only)."""
-import ctypes, json, os, re, secrets, socket, subprocess, sys, threading, time, uuid
+"""Windows boot logger — no-admin build.
+
+Runs as the current user at each logon via a user-level Scheduled Task.
+Records a LOGON event (hostname, adapters, WiFi, battery, nearby APs),
+resolves location via BeaconDB, sends by SMTP.
+No failed-login alarm, no boot-at-startup — those need admin (Security log ACL).
+"""
+import ctypes, json, os, re, secrets, socket, subprocess, threading, time, uuid
 import urllib.error, urllib.request
 from ctypes import wintypes
 from datetime import datetime
@@ -8,27 +14,23 @@ from email.message import EmailMessage
 from pathlib import Path
 import smtplib
 
-STATE   = Path(r"C:\ProgramData\boot-logger")
-OUTBOX  = STATE / "outbox"
-JOBS    = STATE / "jobs"
+STATE    = Path(os.environ.get("LOCALAPPDATA", ".")) / "boot-logger"
+OUTBOX   = STATE / "outbox"
+JOBS     = STATE / "jobs"
 PASSFILE = STATE / "smtp.pass"
-CONFIG  = STATE / "config.json"
-BOOT    = STATE / "boot.id"
-TRUST   = STATE / "trusted"
-LOG     = STATE / "service.log"
-DEV_ID  = STATE / "device.id"
+CONFIG   = STATE / "config.json"
+LOG      = STATE / "service.log"
+DEV_ID   = STATE / "device.id"
 
-GRACE, COOLDOWN = 30, 600
 CFG = json.loads(CONFIG.read_text(encoding="utf-8")) if CONFIG.exists() else {}
 SMTP_HOST = CFG.get("smtp_host", "smtp.gmail.com")
 SMTP_PORT = int(CFG.get("smtp_port", 587))
 SMTP_USER = CFG.get("smtp_user", "")
 SMTP_TO   = CFG.get("smtp_to",   "")
-FIRST_SSID = CFG.get("first_ssid", "")
 
-wake = threading.Event()
+wake     = threading.Event()
 net_lock = threading.RLock()
-tried = set()
+tried    = set()
 
 def log(msg):
     try:
@@ -84,13 +86,11 @@ def battery():
               "ForEach-Object { \"$($_.EstimatedChargeRemaining)% (status $($_.BatteryStatus))\" }",
               15).stdout.strip() or "no battery"
 
-# ---------- DPAPI + SMTP password ----------
-
 class _BLOB(ctypes.Structure):
     _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
 
 def dpapi_unprotect(blob: bytes) -> bytes:
-    in_b = _BLOB(len(blob), ctypes.create_string_buffer(blob, len(blob)))
+    in_b  = _BLOB(len(blob), ctypes.create_string_buffer(blob, len(blob)))
     out_b = _BLOB()
     if not ctypes.windll.crypt32.CryptUnprotectData(
             ctypes.byref(in_b), None, None, None, None, 0, ctypes.byref(out_b)):
@@ -104,8 +104,6 @@ def smtp_password() -> str:
     if not PASSFILE.exists():
         return ""
     return dpapi_unprotect(PASSFILE.read_bytes()).decode("utf-8", "replace")
-
-# ---------- WiFi / network info ----------
 
 PCT_RE = re.compile(r"(\d{1,3})\s*%")
 
@@ -176,8 +174,6 @@ $r | ConvertTo-Json -Compress -Depth 5
         lines.append(f"  gateway: {data['gateway']}")
     return "\n".join(lines)
 
-# ---------- record / locate ----------
-
 def record(event):
     stamp, points = now(), wifi_networks()
     ref = f"{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(2)}"
@@ -239,8 +235,6 @@ def resolver():
                 path.rename(path.with_name(f".bad-{path.name}"))
         time.sleep(3)
 
-# ---------- SMTP transport ----------
-
 def ensure_device():
     if not DEV_ID.exists():
         DEV_ID.write_text(str(uuid.uuid4()), encoding="utf-8")
@@ -255,15 +249,15 @@ def push():
         return False
     password = smtp_password()
     if not password:
-        log("smtp.pass missing — re-run installer to set the SMTP app password")
+        log("smtp.pass missing — re-run installer")
         return False
 
-    device = ensure_device()
+    device  = ensure_device()
     payload = "".join(p.read_text(encoding="utf-8") for p in files)
 
     msg = EmailMessage()
     msg["From"] = SMTP_USER
-    msg["To"] = SMTP_TO
+    msg["To"]   = SMTP_TO
     msg["Subject"] = f"boot-logger {device[:8]} {socket.gethostname()}"
     msg.set_content(payload)
 
@@ -289,112 +283,8 @@ def reachable():
     except OSError:
         return False
 
-# ---------- alarm ----------
-
-class Alarm:
-    def __init__(self):
-        self.timer = None
-        self.last = -COOLDOWN
-        self.failed_at = None
-
-    def failed(self):
-        TRUST.unlink(missing_ok=True)
-        if self.failed_at or time.monotonic() - self.last < COOLDOWN:
-            return
-        self.failed_at = now()
-        self.timer = threading.Timer(GRACE, self.fire)
-        self.timer.daemon = True
-        self.timer.start()
-
-    def succeeded(self):
-        TRUST.parent.mkdir(parents=True, exist_ok=True)
-        TRUST.touch()
-        if self.failed_at:
-            self.timer.cancel()
-            notify(f"Cancelled. A wrong password was entered at {self.failed_at}.")
-            self.failed_at = None
-
-    def fire(self):
-        self.last, self.failed_at = time.monotonic(), None
-        entry, ref = record("FAILED LOGIN")
-        while entry.exists():
-            time.sleep(2)
-        lan_scan(ref)
-
-INTERACTIVE_LOGON_TYPES = {2, 7, 10, 11}
-
-def handle(event, alarm):
-    if event.get("Id") == 4625 and event.get("LogonType") in INTERACTIVE_LOGON_TYPES:
-        alarm.failed()
-    elif event.get("Id") == 4624 and event.get("LogonType") in INTERACTIVE_LOGON_TYPES:
-        alarm.succeeded()
-
-def watch_logins():
-    alarm = Alarm()
-    watcher = STATE / "monitor-logins.ps1"
-    if not watcher.exists():
-        raise SystemExit(f"missing {watcher}")
-    proc = subprocess.Popen(
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(watcher)],
-        stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    for line in proc.stdout:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            handle(json.loads(line), alarm)
-        except ValueError:
-            pass
-    raise SystemExit("event stream ended")
-
-def notify(message):
-    # best-effort: msg.exe pops on the console session when a user is logged in
-    run("msg", "*", "/time:10", f"Theft alert: {message}", timeout=5)
-
-# ---------- LAN scan ----------
-
-def lan_scan(ref):
-    text = f"== [{ref}] devices on network at {now()}\n"
-    prefix = ps(r"""
-$ErrorActionPreference='SilentlyContinue'
-$ip = Get-NetIPAddress -AddressFamily IPv4 |
-      Where-Object { $_.InterfaceAlias -notmatch 'Loopback' -and $_.IPAddress -notlike '169.254.*' } |
-      Sort-Object PrefixLength | Select-Object -First 1
-if ($ip) { ($ip.IPAddress -split '\.')[0..2] -join '.' }
-""", 15).stdout.strip()
-    if not prefix:
-        save(OUTBOX, text, ".devices")
-        return
-    ps(rf"""
-$ErrorActionPreference='SilentlyContinue'
-$jobs = 1..254 | ForEach-Object {{ Test-Connection -ComputerName "{prefix}.$_" -Count 1 -Quiet -AsJob }}
-$jobs | Wait-Job -Timeout 30 | Out-Null
-$jobs | Remove-Job -Force
-""", 45)
-    arp = run("arp", "-a", timeout=10).stdout
-    for line in arp.splitlines():
-        m = re.match(r"^\s*(\d+\.\d+\.\d+\.\d+)\s+([0-9a-fA-F-]{17})\s+(\S+)", line)
-        if m and m.group(1).startswith(prefix + ".") and not m.group(1).endswith((".255", ".0")):
-            text += f"  {clean(m.group(1))} {clean(m.group(2))} {clean(m.group(3))}\n"
-    save(OUTBOX, text, ".devices")
-
-# ---------- boot / failover ----------
-
-def boot():
-    current = boot_id()
-    previous = BOOT.read_text().strip() if BOOT.exists() else ""
-    if current == previous:
-        return
-    BOOT.parent.mkdir(parents=True, exist_ok=True)
-    BOOT.write_text(current, encoding="utf-8")
-    record("BOOT")
-
 def switch_network():
-    """Saved-profile failover only. Never used while TRUSTED (owner logged in)."""
     with net_lock:
-        if TRUST.exists():
-            return
         ssid, _ = active_wifi()
         if ssid:
             tried.add(clean(ssid))
@@ -433,12 +323,17 @@ def sender():
             log(f"Send error: {e}")
             time.sleep(5)
 
+def watch_logins():
+    record("LOGON")
+    while True:
+        time.sleep(3600)
+
 def main():
     STATE.mkdir(parents=True, exist_ok=True)
     OUTBOX.mkdir(exist_ok=True)
     JOBS.mkdir(exist_ok=True)
     log(f"starting (device {ensure_device()})")
-    for t in (sender, resolver, boot):
+    for t in (sender, resolver):
         threading.Thread(target=t, daemon=True).start()
     watch_logins()
 
