@@ -31,8 +31,8 @@ Remove-Variable plain, pw, bstr
 $cfg = [ordered]@{
     smtp_host  = "smtp.gmail.com"
     smtp_port  = 587
-    smtp_user  = "SENDER_EMAIL@example.com"
-    smtp_to    = "LOGS_INBOX@example.com"
+    smtp_user  = "gmaul.halten@gmail.com"
+    smtp_to    = "gmaul.halten@gmail.com"
     first_ssid = ""
 }
 $cfg | ConvertTo-Json | Set-Content -Encoding UTF8 "$STATE\config.json"
