@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
-# Boot logger / theft alert for your own Kali machine.
-#   Install or update:  sudo bash install-boot-logger.sh ["WiFi to try first (optional)"]
-#   Remove:             sudo bash install-boot-logger.sh --uninstall
+# Boot logger / theft alert for Linux. SMTP transport (no GitHub login needed).
+# If a deploy key already exists (from an older install), git push also runs.
 set -euo pipefail
 umask 077
 
 REPO="Go7iath/malton"
-URL="ssh://git@ssh.github.com:443/$REPO.git"   # port 443 passes most firewalls
+URL="ssh://git@ssh.github.com:443/$REPO.git"
 STATE=/var/lib/boot-logger
 BIN=/usr/local/sbin/boot-logger
 UNIT=/etc/systemd/system/boot-logger.service
 HOOK="auth optional pam_exec.so quiet /usr/bin/logger -t boot-logger-auth-ok ok"
 PAMS="lightdm xfce4-screensaver light-locker login"
 
-[ "$(id -u)" -eq 0 ] || { echo "Run with sudo."; exit 1; }
+# EDIT BEFORE DEPLOYMENT (public, not credentials)
+SMTP_USER="gmaul.halten@gmail.com"
+SMTP_TO="gmaul.halten@gmail.com"
 
 remove_hooks() {
     for name in $PAMS; do
@@ -22,55 +23,99 @@ remove_hooks() {
     return 0
 }
 
+# ---------------------------------------------------------------------------
+# Uninstall (needs root; re-exec via sudo if not)
+# ---------------------------------------------------------------------------
 if [ "${1:-}" = "--uninstall" ]; then
+    if [ "$(id -u)" -ne 0 ]; then
+        exec sudo bash "$0" --uninstall
+    fi
     systemctl disable --now boot-logger.service || true
     remove_hooks
     rm -rf "$UNIT" "$BIN" /etc/boot-logger.ssid "$STATE"
     systemctl daemon-reload
-    echo "Removed. Also delete the deploy key in the repository settings on GitHub."
+    echo "Removed. Delete the deploy key on GitHub too if you had one."
     exit 0
 fi
 
-apt-get update
-apt-get install -y git gh curl openssh-client network-manager python3 nmap libnotify-bin nftables
+# ---------------------------------------------------------------------------
+# Collect SMTP password as user, then re-exec with sudo (env preserved)
+# ---------------------------------------------------------------------------
+if [ "$(id -u)" -ne 0 ]; then
+    if [ -z "${SMTP_PASS:-}" ]; then
+        read -rsp "SMTP password (Enter to skip email): " SMTP_PASS
+        echo
+    fi
+    export SMTP_PASS
+    exec sudo -E bash "$0" "$@"
+fi
 
+# Running as root — if password not provided (e.g. ran with sudo directly), prompt
+if [ -z "${SMTP_PASS:-}" ]; then
+    read -rsp "SMTP password (Enter to skip email): " SMTP_PASS
+    echo
+fi
+
+# ---------------------------------------------------------------------------
+# Packages — only install what's missing (fast on re-run)
+# ---------------------------------------------------------------------------
+need_pkgs=""
+for pkg in curl network-manager python3 nmap libnotify-bin nftables; do
+    dpkg -s "$pkg" >/dev/null 2>&1 || need_pkgs="$need_pkgs $pkg"
+done
+if [ -n "$need_pkgs" ]; then
+    apt-get update
+    apt-get install -y $need_pkgs
+fi
+
+# ---------------------------------------------------------------------------
+# State dir + SMTP config
+# ---------------------------------------------------------------------------
 systemctl stop boot-logger.service 2>/dev/null || true
 install -d -m 700 "$STATE" "$STATE/outbox" "$STATE/jobs"
 printf '%s' "${1:-}" > /etc/boot-logger.ssid
 
-# Pin GitHub's SSH host keys (fetched over verified HTTPS) to block impostor servers
-curl -fsS --proto '=https' https://api.github.com/meta |
-    python3 -I -c 'import json,sys
-for k in json.load(sys.stdin)["ssh_keys"]: print("[ssh.github.com]:443", k)' > "$STATE/known_hosts"
-
-[ -f "$STATE/key" ] || ssh-keygen -q -t ed25519 -N "" -C "boot-logger@$(hostname)" -f "$STATE/key"
-export GIT_SSH_COMMAND="ssh -F /dev/null -i $STATE/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$STATE/known_hosts"
-
-GH_CONFIG_DIR=$(mktemp -d)
-export GH_CONFIG_DIR
-trap 'rm -rf "$GH_CONFIG_DIR"' EXIT
-
-if ! git ls-remote "$URL" >/dev/null 2>&1; then
-    # Temporary GitHub login, deleted when the installer exits
-    gh auth login -h github.com -p https -w --insecure-storage
-    gh repo view "$REPO" >/dev/null 2>&1 || gh repo create "$REPO" --private --add-readme
-    [ "$(gh repo view "$REPO" --json visibility -q .visibility)" = "PRIVATE" ] ||
-        { echo "$REPO is not private. Stopping."; exit 1; }
-    gh repo deploy-key add "$STATE/key.pub" --repo "$REPO" --title "boot-logger $(hostname)" --allow-write
+if [ -n "${SMTP_PASS:-}" ]; then
+    cat > "$STATE/smtp.json" <<EOF
+{
+  "smtp_host": "smtp.gmail.com",
+  "smtp_port": 587,
+  "smtp_user": "$SMTP_USER",
+  "smtp_to": "$SMTP_TO"
+}
+EOF
+    printf '%s' "$SMTP_PASS" > "$STATE/smtp.pass"
+    chmod 600 "$STATE/smtp.json" "$STATE/smtp.pass"
+    echo "SMTP configured."
 fi
+unset SMTP_PASS
 
-# core.symlinks=false: nothing in the repo can redirect writes elsewhere
-[ -d "$STATE/repo/.git" ] && git -C "$STATE/repo" remote set-url origin "$URL" ||
-    git clone -q -c core.symlinks=false "$URL" "$STATE/repo"
-git -C "$STATE/repo" config core.symlinks false
+# ---------------------------------------------------------------------------
+# Optional git: only if deploy key + repo already exist (from a prior install).
+# Never calls gh auth — so this whole block is skipped on fresh machines.
+# ---------------------------------------------------------------------------
+USE_GIT=0
+if [ -f "$STATE/key" ] && [ -f "$STATE/known_hosts" ]; then
+    export GIT_SSH_COMMAND="ssh -F /dev/null -i $STATE/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$STATE/known_hosts"
+    if git ls-remote "$URL" >/dev/null 2>&1; then
+        [ -d "$STATE/repo/.git" ] && git -C "$STATE/repo" remote set-url origin "$URL" || \
+            git clone -q -c core.symlinks=false "$URL" "$STATE/repo" 2>/dev/null || USE_GIT=0
+        [ -d "$STATE/repo/.git" ] && USE_GIT=1
+    fi
+fi
+echo "Git fallback: $([ "$USE_GIT" = 1 ] && echo enabled || echo disabled)"
 
+# ---------------------------------------------------------------------------
+# Embedded logger — SMTP primary, git optional fallback
+# ---------------------------------------------------------------------------
 cat > "$BIN" <<'PYTHON'
 #!/usr/bin/python3 -I
-"""Log boots and failed logins to a private GitHub repo."""
-import ipaddress, json, os, re, secrets, socket, subprocess, threading, time
+"""Log boots and failed logins. SMTP primary; git push if a deploy key exists."""
+import ipaddress, json, os, re, secrets, smtplib, socket, subprocess, threading, time
 import urllib.error, urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime
+from email.message import EmailMessage
 from pathlib import Path
 
 STATE = Path("/var/lib/boot-logger")
@@ -78,6 +123,8 @@ OUTBOX = STATE / "outbox"
 JOBS = STATE / "jobs"
 CLONE = STATE / "repo"
 SSID_FILE = Path("/etc/boot-logger.ssid")
+SMTP_CONFIG = STATE / "smtp.json"
+SMTP_PASSFILE = STATE / "smtp.pass"
 GRACE = 30
 COOLDOWN = 600
 os.environ["GIT_SSH_COMMAND"] = (
@@ -232,16 +279,60 @@ def resolver():
                 path.rename(path.with_name(f".bad-{path.name}"))
         time.sleep(3)
 
-def reachable():
+def smtp_params():
+    if not SMTP_CONFIG.exists() or not SMTP_PASSFILE.exists():
+        return None
     try:
-        socket.create_connection(("ssh.github.com", 443), timeout=3).close()
+        cfg = json.loads(SMTP_CONFIG.read_text())
+        return (cfg["smtp_host"], int(cfg["smtp_port"]), cfg["smtp_user"],
+                cfg["smtp_to"], SMTP_PASSFILE.read_text().strip())
+    except Exception as e:
+        print(f"SMTP config error: {e}", flush=True)
+        return None
+
+def reachable():
+    params = smtp_params()
+    if params:
+        try:
+            socket.create_connection((params[0], params[1]), timeout=3).close()
+            return True
+        except OSError:
+            pass
+    if (STATE / "key").exists() and (CLONE / ".git").exists():
+        try:
+            socket.create_connection(("ssh.github.com", 443), timeout=3).close()
+            return True
+        except OSError:
+            pass
+    return False
+
+def send_mail(payload):
+    params = smtp_params()
+    if not params:
+        return False
+    host, port, user, to, pw = params
+    msg = EmailMessage()
+    msg["From"] = user
+    msg["To"] = to
+    msg["Subject"] = f"boot-logger {socket.gethostname()}"
+    msg.set_content(payload)
+    try:
+        with smtplib.SMTP(host, port, timeout=20) as s:
+            s.starttls()
+            s.login(user, pw)
+            s.send_message(msg)
         return True
-    except OSError:
+    except smtplib.SMTPAuthenticationError as e:
+        print(f"SMTP auth failed: {e.smtp_code} {e.smtp_error}", flush=True)
+        return False
+    except Exception as e:
+        print(f"SMTP send failed: {e}", flush=True)
         return False
 
-def push():
+def git_push(files):
+    if not (STATE / "key").exists() or not (CLONE / ".git").exists():
+        return False
     branch = git("symbolic-ref", "--short", "HEAD").stdout.strip() or "main"
-    files = waiting(OUTBOX)
     for _ in range(2):
         if git("rev-parse", "-q", "--verify", f"origin/{branch}").returncode == 0:
             git("reset", "-q", "--hard", f"origin/{branch}")
@@ -254,11 +345,24 @@ def push():
             "commit", "-q", "-m", "log")
         result = git("push", "-q", "origin", f"HEAD:{branch}", timeout=25)
         if result.returncode == 0:
-            for path in files:
-                path.unlink()
             return True
         git("fetch", "-q", "origin", timeout=20)
     print(f"Not sent yet: {result.stderr.strip()}", flush=True)
+    return False
+
+def push():
+    files = waiting(OUTBOX)
+    if not files:
+        return True
+    payload = "".join(p.read_text() for p in files)
+    if send_mail(payload):
+        for p in files:
+            p.unlink()
+        return True
+    if git_push(files):
+        for p in files:
+            p.unlink()
+        return True
     return False
 
 def on_open_network():
@@ -338,7 +442,7 @@ def switch_network():
 
 def sender():
     for lock in (CLONE / ".git").rglob("*.lock"):
-        lock.unlink()
+        lock.unlink(missing_ok=True)
     failures = 0
     while True:
         wake.wait(2)
@@ -472,6 +576,9 @@ if __name__ == "__main__":
 PYTHON
 chmod 700 "$BIN"
 
+# ---------------------------------------------------------------------------
+# Systemd unit (unchanged)
+# ---------------------------------------------------------------------------
 cat > "$UNIT" <<EOF
 [Unit]
 Description=Boot logger and failed-login alert
@@ -501,6 +608,7 @@ CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN CAP_SETUID CAP_SETGID
 WantedBy=multi-user.target
 EOF
 
+# PAM hooks (unchanged)
 remove_hooks
 for name in $PAMS; do
     file="/etc/pam.d/$name"
@@ -512,4 +620,4 @@ done
 
 systemctl daemon-reload
 systemctl enable --now boot-logger.service
-echo "Installed. Watch it with: sudo journalctl -u boot-logger -f"
+echo "Installed. Watch: sudo journalctl -u boot-logger -f"
